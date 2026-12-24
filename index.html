@@ -31,8 +31,7 @@ button:disabled{opacity:.45}:focus-visible{outline:3px solid var(--teal);outline
 <div><span>Liaison Claude</span><b id="sDb">Connexion…</b></div>
 <div><span>Dernier envoi</span><b id="sLast">Aucun</b></div>
 </section>
-<div class="row"><button class="go" id="connect">Connecter le synthé</button><button id="share" aria-pressed="false">Partager l’état avec Claude</button><button id="check">Vérifier les envois</button><button id="panic">Couper le son</button><button id="pause" aria-pressed="false">Mettre en pause</button></div>
-<p style="font-size:14px;color:var(--soft)">Le partage envoie l’état du MIDI et le journal à ntfy.sh, un service public : toute personne ayant l’adresse peut les lire. Rien d’autre n’est transmis.</p>
+<div class="row"><button class="go" id="connect">Connecter le synthé</button><button id="share">Copier l’état</button><button id="check">Vérifier les envois</button><button id="panic">Couper le son</button><button id="pause" aria-pressed="false">Mettre en pause</button></div>
 <div class="two"><label>Sortie MIDI<select id="out"><option value="">Aucune</option></select></label><label>Canal<select id="ch"></select></label></div>
 
 <h2>Tester</h2>
@@ -70,20 +69,16 @@ function log(t,bad){
   $('log').prepend(li);while($('log').children.length>25)$('log').lastChild.remove();
   report();
 }
-// Partage facultatif de l'état, activé par un bouton : au plus un envoi toutes les 8 s
-const SHARE='https://ntfy.sh/relais-fm1-54d38ad5652d16dddbe4';
-let sharing=store.get('share')==='1',shareT=0;
-function report(){
-  if(!sharing||shareT)return;
-  shareT=setTimeout(async()=>{shareT=0;
-    const names=m=>midi?[...midi[m].values()].map(p=>p.name||'?'):[];
-    const d={v:3,midi:st.midi,sortie:out?out.name:'',sorties:names('outputs'),entrees:names('inputs'),canal:+$('ch').value,pause:paused,dernier:st.lastId,resultat:st.lastResult,firmware:st.firmware||'',journal:lines.slice(0,10),recu:received.slice(0,5).map(x=>x.slice(0,160))};
-    try{const a=await fetch(SHARE,{method:'POST',body:JSON.stringify(d)});if(!a.ok)throw Error('erreur '+a.status);$('share').textContent='État partagé'}
-    catch(e){$('share').textContent='Partage en échec';console.error(e)}
-  },8000);
+function report(){}
+// État à coller dans la conversation avec Claude : rien n'est envoyé ailleurs
+async function copyState(){
+  const names=m=>midi?[...midi[m].values()].map(p=>p.name||'?'):[];
+  const t='État du relais FM-1\n'+JSON.stringify({midi:st.midi,firmware:st.firmware||'',sortie:out?out.name:'',sorties:names('outputs'),entrees:names('inputs'),canal:+$('ch').value,pause:paused,dernier:st.lastId,resultat:st.lastResult,journal:lines.slice(0,15),recu:received.slice(0,5).map(x=>x.slice(0,160))},null,1);
+  let ok=false;
+  try{await navigator.clipboard.writeText(t);ok=true}catch{
+    const a=document.createElement('textarea');a.value=t;document.body.append(a);a.select();try{ok=document.execCommand('copy')}catch{}a.remove()}
+  $('share').textContent=ok?'Copié':'Copie impossible';setTimeout(()=>{$('share').textContent='Copier l’état'},2000);
 }
-function drawShare(){$('share').setAttribute('aria-pressed',sharing);$('share').textContent=sharing?'Partage activé':'Partager l’état avec Claude'}
-
 
 function parse(h){
   const t=String(h).trim().split(/[\s,]+/);
@@ -229,7 +224,7 @@ async function check(manual){
   checking=false;
 }
 $('check').onclick=()=>check(true);
-$('share').onclick=()=>{sharing=!sharing;store.set('share',sharing?'1':'0');drawShare();if(sharing)report()};drawShare();
+$('share').onclick=copyState;
 addEventListener('visibilitychange',()=>{if(!document.hidden)check()});
 setInterval(()=>{if(!document.hidden)check()},90000);
 check();
