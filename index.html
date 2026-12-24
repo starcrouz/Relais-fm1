@@ -42,8 +42,8 @@ button:disabled{opacity:.45}:focus-visible{outline:3px solid var(--teal);outline
 .keys button.on{background:#4fd1c0}
 </style>
 <div class="keys" id="keys"></div>
-<div class="row"><button id="bell">Envoyer le patch « cloche »</button><button id="ident">Interroger le synthé</button><button id="again" disabled>Rejouer le dernier envoi</button></div>
-<p id="tip">Le patch remplace le son en cours d'édition. Joue ensuite une touche pour l'écouter.</p>
+<div class="row"><button id="bell">Mettre la cloche sur cette piste</button><button id="ident">Interroger le synthé</button><button id="again" disabled>Rejouer le dernier envoi</button></div>
+<p id="tip">La cloche remplace le son en cours de la piste choisie (canal 1, 2 ou 3). Sauvegarde ton projet avant si tu y tiens.</p>
 
 <details><summary>Envoi manuel, si la liaison Claude ne marche pas</summary>
 <p>Colle ici le message en hexadécimal donné par Claude.</p>
@@ -77,7 +77,7 @@ function report(){
   if(!sharing||shareT)return;
   shareT=setTimeout(async()=>{shareT=0;
     const names=m=>midi?[...midi[m].values()].map(p=>p.name||'?'):[];
-    const d={v:3,midi:st.midi,sortie:out?out.name:'',sorties:names('outputs'),entrees:names('inputs'),canal:+$('ch').value,pause:paused,dernier:st.lastId,resultat:st.lastResult,journal:lines.slice(0,10),recu:received.slice(0,5).map(x=>x.slice(0,160))};
+    const d={v:3,midi:st.midi,sortie:out?out.name:'',sorties:names('outputs'),entrees:names('inputs'),canal:+$('ch').value,pause:paused,dernier:st.lastId,resultat:st.lastResult,firmware:st.firmware||'',journal:lines.slice(0,10),recu:received.slice(0,5).map(x=>x.slice(0,160))};
     try{const a=await fetch(SHARE,{method:'POST',body:JSON.stringify(d)});if(!a.ok)throw Error('erreur '+a.status);$('share').textContent='État partagé'}
     catch(e){$('share').textContent='Partage en échec';console.error(e)}
   },8000);
@@ -92,7 +92,9 @@ function parse(h){
   if(b[0]===0xF0){
     if(b[b.length-1]!==0xF7||b.slice(1,-1).some(x=>x>127))throw Error('SysEx mal formé');
     // Seulement les sons Yamaha/DX7 et l'identification : jamais de mise à jour du firmware
-    if(b[1]!==0x43&&!(b[1]===0x7E&&b[3]===6&&b[4]===1))throw Error('SysEx refusé : seuls les sons DX7 sont permis');
+    // SLOOP (F0 7D 46 4C) : lecture, choix de piste, preset, paramètre de piste, son FM6 en mémoire vive seulement
+    const sloop=b[1]===0x7D&&b[2]===0x46&&b[3]===0x4C&&([1,2,4,5,6,8,10,27,29,31,68,70].includes(b[4])||b[4]===69&&b[5]===0);
+    if(b[1]!==0x43&&!sloop&&!(b[1]===0x7E&&b[3]===6&&b[4]===1))throw Error('SysEx refusé : commande non autorisée');
   }else{
     const n={8:3,9:3,10:3,11:3,12:2,13:2,14:3}[b[0]>>4];
     if(b.length!==n||b.slice(1).some(x=>x>127))throw Error('Message MIDI invalide');
@@ -105,8 +107,23 @@ function send(b){if(!out)throw Error('Aucun synthé connecté');out.send(onChann
 function stop(){timers.forEach(clearTimeout);timers=[];if(!out)return;
   try{for(let n=0;n<128;n++)send([0x80,n,0]);send([0xB0,64,0]);send([0xB0,123,0])}catch(e){log(e.message,true)}}
 
+// Son DX7 de 155 octets -> 128 octets compacts, le format que SLOOP attend
+function pack(v){
+  if(!Array.isArray(v)||v.length!==155||v.some(x=>!Number.isInteger(x)||x<0||x>127))throw Error('Son FM invalide');
+  const o=[];
+  for(let k=0;k<6;k++){const p=v.slice(k*21,k*21+21);o.push(...p.slice(0,11),p[12]<<2|p[11],p[20]<<3|p[13],p[15]<<2|p[14],p[16],p[18]<<1|p[17],p[19])}
+  const g=v.slice(126);
+  return [...o,...g.slice(0,9),g[10]<<3|g[9],...g.slice(11,15),g[17]<<4|g[16]<<1|g[15],g[18],...g.slice(19)];
+}
+const FL=(...a)=>hexOf([0xF0,0x7D,0x46,0x4C,...a,0xF7]);
+// Canaux 1 à 3 = pistes 1 à 3 de SLOOP. Choisir la piste, y mettre le moteur FM6, puis envoyer le son
+function voiceEvents(v){
+  const c=+$('ch').value;if(c>3)throw Error('Choisis le canal 1, 2 ou 3 : ce sont les pistes de SLOOP');
+  return [{t:0,b:FL(27,c-1)},{t:150,b:FL(8,9,0)},{t:900,b:FL(69,0,c-1,...pack(v))}];
+}
 function play(cmd){
-  const ev=(cmd.events||[]).map(e=>({t:Math.max(0,+e.t||0),b:parse(e.b)}));
+  const pre=cmd.voice?voiceEvents(cmd.voice):[],lag=cmd.voice?1400:0;
+  const ev=[...pre,...(cmd.events||[]).map(e=>({t:(+e.t||0)+lag,b:e.b}))].map(e=>({t:Math.max(0,e.t),b:parse(e.b)}));
   if(!ev.length)throw Error('Envoi vide');
   if(!out)throw Error('Aucun synthé connecté');
   if(timers.length)stop();
@@ -128,14 +145,37 @@ function refresh(){
   show('sOut',out?out.name||'Connecté':outs.length?'Choisis une sortie':'Aucun appareil détecté',!out);
   for(const i of midi.inputs.values())if(!wired.has(i)){wired.add(i);i.onmidimessage=e=>{
     if(!e.data||e.data[0]>=0xF8)return;received.unshift(hexOf(e.data.slice(0,200))+(e.data.length>200?' …':''));received.length=Math.min(received.length,10);
+    if(reply(e.data))return;
     if(e.data[0]===0xF0)log('Reçu du synthé : '+hexOf(e.data.slice(0,24)));else report()}}
   if((old&&old.id)!==(out&&out.id))log(out?'Synthé connecté : '+out.name:'Synthé débranché',!out);
   flush();
 }
+// Réponses de SLOOP
+let gotInfo=null,probing=false;
+function reply(d){
+  if(d[0]!==0xF0||d[1]!==0x7D||d[2]!==0x46||d[3]!==0x4C)return false;
+  if(d[4]===1){let v='';for(let i=5;i<d.length&&d[i]>=32&&d[i]<127;i++)v+=String.fromCharCode(d[i]);st.firmware=v;if(gotInfo)gotInfo();log('Firmware : '+v)}
+  else if(d[4]===69)log(d[7]===0?'Son FM accepté par la piste '+(d[6]+1):'Son FM refusé, code '+d[7],d[7]!==0);
+  else if(d[4]===8)log('Moteur '+d[5]+', preset '+d[6]);
+  else if(d[4]!==27)log('Réponse SLOOP : '+hexOf(d.slice(4,24)));
+  return true;
+}
+// Demande la version sur chaque sortie et garde celle qui répond
+async function probe(){
+  if(!midi){log('Connecte d’abord le synthé',true);return}
+  const all=[...midi.outputs.values()].sort((a,b)=>/midiweb/i.test(a.name)-/midiweb/i.test(b.name));
+  for(const o of all){
+    const ok=await new Promise(res=>{const t=setTimeout(()=>res(false),700);gotInfo=()=>{clearTimeout(t);res(true)};
+      try{o.send([0xF0,0x7D,0x46,0x4C,1,0xF7])}catch(e){clearTimeout(t);res(false)}});
+    gotInfo=null;
+    if(ok){out=o;$('out').value=o.id;show('sOut',(o.name||'Connecté'));log('Réponse par la sortie '+o.name);return}
+  }
+  log('Aucune réponse de SLOOP sur '+all.length+' sortie(s)',true);
+}
 async function connect(){
   if(!navigator.requestMIDIAccess){st.midi='API absente';show('sMidi','Indisponible ici',true);log('Ce navigateur ne donne pas accès au MIDI. Ouvre la page dans MIDIWeb Browser.',true);return}
   $('connect').disabled=true;show('sMidi','Demande en cours…');
-  try{midi=await navigator.requestMIDIAccess({sysex:true});st.midi='accordé, sysex='+midi.sysexEnabled;show('sMidi','Accordé');midi.onstatechange=refresh;refresh();log('Accès MIDI accordé')}
+  try{midi=await navigator.requestMIDIAccess({sysex:true});st.midi='accordé, sysex='+midi.sysexEnabled;show('sMidi','Accordé');midi.onstatechange=refresh;log('Accès MIDI accordé');probing=true;refresh();await probe();probing=false;flush()}
   catch(e){st.midi='refusé';st.error=(e&&e.name||'')+' '+(e&&e.message||e);show('sMidi','Refusé',true);log('Accès MIDI refusé : '+st.error,true)}
   $('connect').disabled=false;
 }
@@ -146,8 +186,7 @@ function bell(){
   const m=[95,45,30,35],c=[96,32,24,34],L=[99,70,0,0];
   const v=[...op(m,L,3,72,7,0,7),...op(c,L,2,82,2,0,9),...op(m,L,3,74,3,50,7),...op(c,L,2,90,1,0,5),...op(m,L,3,76,3,50,8),...op(c,L,2,96,1,0,7),
     99,99,99,99,50,50,50,50,4,3,1,30,0,0,0,0,0,3,24,...Array.from('CLOCHE    ',x=>x.charCodeAt(0))];
-  const sum=v.reduce((a,b)=>a+b,0);
-  return [0xF0,0x43,0,0,1,0x1B,...v,(128-sum%128)%128,0xF7];
+  return v;
 }
 
 $('ch').append(...Array.from({length:16},(_,i)=>new Option(i+1,i+1)));$('ch').value=store.get('ch')||'1';
@@ -156,8 +195,8 @@ $('ch').onchange=()=>{const n=$('ch').value;store.set('ch',n);log('Canal '+n)};
 $('out').onchange=()=>{out=midi&&[...midi.outputs.values()].find(o=>o.id===$('out').value)||null;if(out)store.set('out',out.name);show('sOut',out?out.name:'Choisis une sortie',!out);flush()};
 $('connect').onclick=connect;$('panic').onclick=()=>{stop();log('Son coupé')};
 $('pause').onclick=()=>{paused=!paused;$('pause').setAttribute('aria-pressed',paused);$('pause').textContent=paused?'Reprendre':'Mettre en pause';if(paused)stop();log(paused?'En pause : les envois de Claude attendent':'Relais actif');flush()};
-$('bell').onclick=act(()=>play({label:'Patch cloche',events:[{b:hexOf(bell())}]}));
-$('ident').onclick=act(()=>play({label:'Identification',events:[{b:'F0 7E 7F 06 01 F7'}]}));
+$('bell').onclick=act(()=>play({label:'Cloche FM6',voice:bell(),events:[[0,72],[350,76],[700,79],[1050,84]].flatMap(([t,n])=>[{t,b:hexOf([0x90,n,100])},{t:t+900,b:hexOf([0x80,n,0])}])}));
+$('ident').onclick=act(()=>probe());
 $('again').onclick=act(()=>last&&play(last));
 $('sendhex').onclick=act(()=>play({label:'Envoi manuel',events:$('hex').value.trim().split('\n').filter(x=>x.trim()).map((b,i)=>({t:i*60,b}))}));
 [['Do',60],['Ré',62],['Mi',64],['Fa',65],['Sol',67],['La',69],['Si',71],['Do',72]].forEach(([n,k])=>{
@@ -173,7 +212,7 @@ if(!navigator.requestMIDIAccess){st.midi='API absente';show('sMidi','Indisponibl
 const BOX='https://api.github.com/repos/starcrouz/Relais-fm1/contents/command.json?ref=main';
 let pending=null,checking=false,lastCheck=0;
 function flush(){
-  if(!pending||paused)return;
+  if(!pending||paused||probing)return;
   if(!out){show('sLast','En attente du synthé : '+(pending.label||''),true);return}
   const c=pending;pending=null;store.set('seen',String(c.id));run(c);
 }
