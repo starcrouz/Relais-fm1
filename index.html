@@ -156,7 +156,7 @@ addEventListener('pagehide',stop);
 if(!navigator.requestMIDIAccess){st.midi='API absente';show('sMidi','Indisponible ici',true)}
 
 // Boîte aux lettres : command.json dans le dépôt GitHub. L'API anonyme permet 60 lectures par heure.
-const BOX='https://api.github.com/repos/starcrouz/relais-fm1/contents/command.json?ref=main';
+const BOX='https://api.github.com/repos/starcrouz/Relais-fm1/contents/command.json?ref=main';
 let pending=null,checking=false,lastCheck=0;
 function flush(){
   if(!pending||paused)return;
