@@ -128,10 +128,91 @@ async function playSong(c,mine){
     };tick();
   };prep();
 }
+// Installation dans le séquenceur : seulement après un appui. Chaque réponse du synthé est comparée à ce qui est demandé
+let installing=false,abort=false;
+const u35=n=>[0,1,2,3,4].map(i=>Math.floor(n/2**(7*i))%128),r35=a=>a.reduce((x,b,i)=>x+b*2**(7*i),0);
+const pack7=p=>{const o=[];for(let i=0;i<p.length;i+=7){const c=p.slice(i,i+7);o.push(c.reduce((m,b,k)=>m|(b>>7)<<k,0),...c.map(b=>b&127))}return o};
+const unpack7=a=>{const o=[];for(let i=0;i<a.length;i+=8)for(let k=1;k<8&&i+k<a.length;k++)o.push(a[i+k]|(a[i]>>(k-1)&1)<<7);return o};
+const crc32=b=>{let c=-1;for(const x of b){c^=x;for(let k=0;k<8;k++)c=c>>>1^(c&1?0xEDB88320:0)}return(c^-1)>>>0};
+const w14=v=>[v+8192&127,v+8192>>7];
+async function cmd(c,a,ok,ms=1500){
+  for(let k=0;;k++){
+    if(abort)throw Error('Installation arrêtée');
+    try{const d=await ask([c,...a],c,ms);if(!ok||ok(d))return d;throw Error('Réponse inattendue du synthé à la commande '+c)}
+    catch(e){if(k>=2)throw e;await new Promise(r=>setTimeout(r,200))}
+  }
+}
+const same=a=>d=>a.every((x,i)=>d[i]===x);
+function checkInstall(I){
+  const int=(x,a,b)=>Number.isInteger(x)&&x>=a&&x<=b;
+  if(!int(I.bpm,40,240)||I.sections.length!==4||!I.order.length||I.order.length>16||!I.order.every(([s,b])=>int(s,0,3)&&int(b,1,64)))throw Error('Morceau invalide');
+  for(const s of I.sections){
+    for(const t of [...s.tracks,s.drums])if(!int(t.len,1,64)||!int(t.div,0,8)||!int(t.swg,0,100)||!int(t.gate,1,127))throw Error('Morceau invalide');
+    if(s.tracks.length!==3||!s.tracks.every(t=>t.ev.every(([p,n,d,v])=>int(p,0,63)&&n.length>0&&n.length<5&&n.every(x=>int(x,0,127))&&int(d,1,64)&&int(v,1,127))))throw Error('Morceau invalide');
+    if(!s.drums.ev.every(([p,l])=>int(p,0,63)&&l.every(([a,b])=>int(a,0,15)&&int(b,0,3))))throw Error('Morceau invalide');
+  }
+}
+async function install(c,mine){
+  const I=c.install,say=t=>{$('songPart').textContent=t},param=(t,i,v)=>cmd(31,[t,i,...w14(v)],same([t,i,...w14(v)]));
+  if(!out)throw Error('Aucun synthé connecté');
+  checkInstall(I);installing=true;abort=false;
+  for(const b of ['songPlay','songMine','read','connect'])$(b).disabled=true;
+  try{wake=await navigator.wakeLock.request('screen')}catch{}
+  try{
+    const w=wake;stop();wake=w;
+    log('Installation : '+c.label+(mine?' (tes sons)':''));
+    say('Arrêt du séquenceur…');await cmd(77,[1,0]);
+    for(let k=0;;k++){const d=await cmd(77,[0]);if(!(d[1]&11))break;if(k>20)throw Error('Arrête d’abord le séquenceur du FM-1');await new Promise(r=>setTimeout(r,150))}
+    if(!mine){say('Sons d’origine…');for(const h of c.setup||[]){const b=parse(h);await cmd(b[4],b.slice(5,-1));if(b[4]===8)await new Promise(r=>setTimeout(r,500))}}
+    await cmd(3,[1,0,...w14(I.bpm)],same([1,0,...w14(I.bpm)]));await cmd(3,[1,1,...w14(0)],same([1,1,...w14(0)]));
+    say('Nettoyage de la boucle…');
+    for(let t=0;t<4;t++){
+      const L=await cmd(37,[t],same([t]));for(let i=0;i<L[1];i++)await cmd(38,[t,L[2+i*4],L[3+i*4]]);
+      const M=await cmd(39,[t],same([t]));for(let i=0;i<64;i++)if(M[1+i]!==64)await cmd(40,[t,i,64],same([t,i,64]));
+      const F=unpack7((await cmd(41,[t],same([t]))).slice(1));for(let i=0;i<64;i++)if(F[i>>2]>>2*(i&3)&3)await cmd(42,[t,i,0],same([t,i,0]));
+    }
+    for(let s=0;s<4;s++){
+      const S=I.sections[s],nm='Section '+'ABCD'[s]+' ('+S.name+')';
+      for(let t=0;t<3;t++){
+        const T=S.tracks[t],st=Array.from({length:64},()=>[0,0,0,0,0,2,0,0,0,0,0]);
+        for(const [p,n,d,v] of T.ev){const q=[...n,0,0,0,0].slice(0,4);st[p]=[n.length,...q,0,0,v,0,0,0];for(let i=1;i<d;i++)st[p+i]=[0,0,0,0,0,1,0,0,0,0,0]}
+        for(const [i,v] of [[29,T.len],[30,T.div],[31,T.swg],[32,T.gate]])await param(t,i,v);
+        for(let i=0;i<64;i++){if(i%16===0)say(nm+' : piste '+(t+1)+', '+Math.round(i/.64)+' %');await cmd(30,[t,i,...st[i]],same([t,i,...st[i]]))}
+      }
+      const D=S.drums,on=new Map(D.ev);
+      for(const [i,v] of [[29,D.len],[30,D.div],[31,D.swg],[32,D.gate]])await param(3,i,v);
+      for(let i=0;i<64;i++){
+        if(i%16===0)say(nm+' : batterie, '+Math.round(i/.64)+' %');
+        let o=0,l=0;for(const [a,b] of on.get(i)||[]){o|=1<<a;l+=b*4**a}
+        const m=[i,o&127,o>>7&127,o>>14&3,...u35(l),0,0,0,0,0];await cmd(33,m,same(m));
+      }
+      say(nm+' : enregistrement…');await cmd(9,[1,s],d=>d[0]===1&&d[1]===s&&d[2]===1&&!d[3],8000);log(nm+' enregistrée');
+    }
+    say('Ordre du morceau…');
+    const l=await cmd(34,[],d=>d[0]===0,4000);let N=0,C=0;
+    for(let i=0;i<l[1];i++){const e=l.slice(2+i*11,13+i*11);if(e[0]===1){N=r35(e.slice(1,6));C=r35(e.slice(6,11))}}
+    if(N<84||N>4096)throw Error('Réglages du synthé illisibles');
+    const P=[];while(P.length<N){const n=Math.min(256,N-P.length),d=await cmd(35,[1,...u35(P.length),n&127,n>>7],d=>d[0]===1&&d[1]===0&&r35(d.slice(2,7))===P.length);P.push(...unpack7(d.slice(9)).slice(0,n))}
+    if(crc32(P)!==C||P[0]!==0x33||P[1]!==0x52||P[2]!==0x45||P[3]!==0x50)throw Error('Réglages du synthé mal lus, rien n’a été changé');
+    P[48]=I.order.length;P[49]=0;for(let i=0;i<16;i++){const e=I.order[i]||[0,4];P[52+i*2]=e[0];P[53+i*2]=e[1]}
+    const rc=op=>d=>d[0]===op&&d[1]===1&&d[2]===0;
+    await cmd(36,[0,1,...u35(N),...u35(crc32(P))],rc(0));
+    for(let i=0;i<N;i+=256)await cmd(36,[1,1,...u35(i),...pack7(P.slice(i,i+256))],rc(1));
+    await cmd(36,[2,1],rc(2),8000);
+    let q=await cmd(77,[0]);
+    if(!(q[1]&4)){await cmd(77,[2,7,12,1]);await cmd(77,[2,7,12,0]);q=await cmd(77,[0])}
+    log('Morceau installé'+(q[1]&4?', mode song activé':''));
+    say(q[1]&4?'Installé. Appuie sur PLAY sur le FM-1.':'Installé. Fais SAVE + touche blanche 13, puis PLAY.');
+  }catch(e){say('Échec : '+e.message);log(e.message,true)}
+  installing=false;if(wake){wake.release().catch(()=>{});wake=null}
+  for(const b of ['songPlay','songMine','read','connect'])$(b).disabled=false;
+}
 function offer(c){$('song').hidden=false;$('songName').textContent=c.label;$('songInfo').textContent=c.confirm||'';$('songPart').textContent='';
+  if(c.install){$('songPlay').textContent='Installer avec les sons d’origine';$('songMine').textContent='Installer avec mes sons actuels';$('songPlay').onclick=()=>install(c).catch(e=>log(e.message,true));$('songMine').onclick=()=>install(c,true).catch(e=>log(e.message,true));return}
+  $('songPlay').textContent='Jouer le morceau';$('songMine').textContent='Jouer avec mes sons';
   $('songPlay').onclick=()=>playSong(c).catch(e=>log(e.message,true));
   $('songMine').onclick=()=>playSong(c,true).catch(e=>log(e.message,true))}
-$('songStop').onclick=()=>{stop();$('songPart').textContent='Arrêté'};
+$('songStop').onclick=()=>{if(installing){abort=true;return}stop();$('songPart').textContent='Arrêté'};
 function stop(){songOff();timers.forEach(clearTimeout);timers=[];if(!out)return;
   try{for(let n=0;n<128;n++)send([0x80,n,0]);send([0xB0,64,0]);send([0xB0,123,0])}catch(e){log(e.message,true)}}
 
@@ -180,7 +261,7 @@ function refresh(){
 }
 // Lecture seule des réglages : les 4 pistes (29) puis les réglages globaux (4). Rien n'est modifié sur le synthé
 const waits={};
-const ask=(b,cmd)=>new Promise((ok,no)=>{const t=setTimeout(()=>{delete waits[cmd];no(Error('SLOOP ne répond pas'))},1500);
+const ask=(b,cmd,ms=1500)=>new Promise((ok,no)=>{const t=setTimeout(()=>{delete waits[cmd];no(Error('SLOOP ne répond pas'))},ms);
   waits[cmd]=d=>{clearTimeout(t);delete waits[cmd];ok([...d].slice(5,-1))};
   try{raw([0xF0,0x7D,0x46,0x4C,...b,0xF7])}catch(e){clearTimeout(t);delete waits[cmd];no(e)}});
 const v14=a=>{const o=[];for(let i=0;i+1<a.length;i+=2)o.push((a[i]|a[i+1]<<7)-8192);return o};
@@ -264,10 +345,10 @@ if(!navigator.requestMIDIAccess){st.midi='API absente';show('sMidi','Indisponibl
 const BOX='https://api.github.com/repos/starcrouz/Relais-fm1/contents/command.json?ref=main';
 let offered=null,pending=null,checking=false,lastCheck=0;
 function flush(){
-  if(!pending||paused||probing)return;
+  if(!pending||paused||probing||installing)return;
   if(!out){show('sLast','En attente du synthé : '+(pending.label||''),true);return}
   const c=pending;pending=null;
-  if(c.notes){offer(c);show('sLast','Prêt : '+c.label);return}
+  if(c.notes||c.install){offer(c);show('sLast','Prêt : '+c.label);return}
   store.set('seen',String(c.id));run(c);
 }
 async function check(manual){
@@ -277,7 +358,7 @@ async function check(manual){
     if(a.status===403||a.status===429)throw Error('trop de vérifications, réessaie plus tard');
     if(!a.ok)throw Error('erreur '+a.status);
     const c=await a.json();show('sDb','Active');
-    if(c.notes&&offered!==c.id||!c.notes&&String(c.id)!==store.get('seen')&&!(pending&&pending.id===c.id)){offered=c.id;pending=c;log('Nouvel envoi : '+(c.label||c.id));flush()}
+    if((c.notes||c.install)&&offered!==c.id||!c.notes&&!c.install&&String(c.id)!==store.get('seen')&&!(pending&&pending.id===c.id)){offered=c.id;pending=c;log('Nouvel envoi : '+(c.label||c.id));flush()}
     else if(manual&&!pending)log('Rien de nouveau');
   }catch(e){show('sDb','Erreur',true);log('Lecture des envois : '+e.message,true)}
   checking=false;
