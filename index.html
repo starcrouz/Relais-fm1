@@ -31,6 +31,7 @@ button:disabled{opacity:.45}:focus-visible{outline:3px solid var(--teal);outline
 <div><span>Liaison Claude</span><b id="sDb">Connexion…</b></div>
 <div><span>Dernier envoi</span><b id="sLast">Aucun</b></div>
 </section>
+<section id="song" hidden style="border:2px solid var(--teal);border-radius:10px;padding:16px;margin-top:12px"><h2 id="songName" style="margin:0 0 6px"></h2><p id="songInfo"></p><button class="go" id="songPlay">Jouer le morceau</button> <button id="songStop">Arrêter</button><p id="songPart" aria-live="polite" style="font-size:24px;font-weight:600;margin:12px 0 0"></p></section>
 <div class="row"><button class="go" id="connect">Connecter le synthé</button><button id="share">Copier l’état</button><button id="check">Vérifier les envois</button><button id="panic">Couper le son</button><button id="pause" aria-pressed="false">Mettre en pause</button></div>
 <div class="two"><label>Sortie MIDI<select id="out"><option value="">Aucune</option></select></label><label>Canal<select id="ch"></select></label></div>
 
@@ -88,7 +89,7 @@ function parse(h){
     if(b[b.length-1]!==0xF7||b.slice(1,-1).some(x=>x>127))throw Error('SysEx mal formé');
     // Seulement les sons Yamaha/DX7 et l'identification : jamais de mise à jour du firmware
     // SLOOP (F0 7D 46 4C) : lecture, choix de piste, preset, paramètre de piste, son FM6 en mémoire vive seulement
-    const sloop=b[1]===0x7D&&b[2]===0x46&&b[3]===0x4C&&([1,2,4,5,6,8,10,27,29,31,68,70].includes(b[4])||b[4]===69&&b[5]===0);
+    const sloop=b[1]===0x7D&&b[2]===0x46&&b[3]===0x4C&&([1,2,4,5,6,8,10,27,29,31,68,70].includes(b[4])||b[4]===69&&b[5]===0||b[4]===3&&b[5]===1&&b[6]===0);
     if(b[1]!==0x43&&!sloop&&!(b[1]===0x7E&&b[3]===6&&b[4]===1))throw Error('SysEx refusé : commande non autorisée');
   }else{
     const n={8:3,9:3,10:3,11:3,12:2,13:2,14:3}[b[0]>>4];
@@ -99,7 +100,38 @@ function parse(h){
 function onChannel(b){const c=+$('ch').value-1,r=b.slice();if(r[0]<0xF0)r[0]=r[0]&0xF0|c;else if(r[0]===0xF0&&r[1]===0x43)r[2]=r[2]&0xF0|c;return r}
 function send(b){if(!out)throw Error('Aucun synthé connecté');out.send(onChannel(b))}
 
-function stop(){timers.forEach(clearTimeout);timers=[];if(!out)return;
+// Morceau sur plusieurs pistes : notes [ms, canal, note, vélocité, durée], canaux fixes (1 à 3 synthés, 10 batterie)
+let songT=0,held=new Set(),wake=null;
+const raw=b=>{if(!out)throw Error('Aucun synthé connecté');out.send(b)};
+function songOff(){clearTimeout(songT);songT=0;if(out)for(const k of held)try{raw([0x80|k>>7,k&127,0])}catch{}held.clear();if(wake){wake.release().catch(()=>{});wake=null}}
+async function playSong(c){
+  stop();if(!out)throw Error('Aucun synthé connecté');
+  const set=(c.setup||[]).map(parse),ev=[];
+  for(const n of c.notes){
+    if(!Array.isArray(n)||n.length!==5||n.some(x=>!Number.isInteger(x)||x<0)||n[1]<1||n[1]>16||n[2]>127||n[3]>127)throw Error('Morceau invalide');
+    ev.push([n[0],1,(n[1]-1)<<7|n[2],n[3]],[n[0]+n[4],0,(n[1]-1)<<7|n[2],0]);
+  }
+  ev.sort((a,b)=>a[0]-b[0]||a[1]-b[1]);
+  try{wake=await navigator.wakeLock.request('screen')}catch{}
+  log('Morceau : '+c.label);show('sLast',c.label);$('songPart').textContent='Préparation des sons…';
+  let i=0;
+  const prep=()=>{
+    if(i<set.length){const b=set[i++];try{raw(b)}catch(e){log(e.message,true);songOff();return}songT=setTimeout(prep,b[4]===8?500:70);return}
+    const t0=performance.now()+500;let k=0,m=0;
+    const tick=()=>{
+      const now=performance.now()-t0;
+      try{while(k<ev.length&&ev[k][0]<=now){const [t,on,key,v]=ev[k++];
+        if(on){if(now-t<150){raw([0x90|key>>7,key&127,v]);held.add(key)}}else if(held.delete(key))raw([0x80|key>>7,key&127,0])}}
+      catch(e){log(e.message,true);songOff();return}
+      while(c.marks&&m<c.marks.length&&c.marks[m][0]<=now)$('songPart').textContent=c.marks[m++][1];
+      if(k<ev.length)songT=setTimeout(tick,4);else{songOff();log('Morceau terminé')}
+    };tick();
+  };prep();
+}
+function offer(c){$('song').hidden=false;$('songName').textContent=c.label;$('songInfo').textContent=c.confirm||'';$('songPart').textContent='';
+  $('songPlay').onclick=()=>{store.set('seen',String(c.id));playSong(c).catch(e=>log(e.message,true))}}
+$('songStop').onclick=()=>{stop();$('songPart').textContent='Arrêté'};
+function stop(){songOff();timers.forEach(clearTimeout);timers=[];if(!out)return;
   try{for(let n=0;n<128;n++)send([0x80,n,0]);send([0xB0,64,0]);send([0xB0,123,0])}catch(e){log(e.message,true)}}
 
 // Son DX7 de 155 octets -> 128 octets compacts, le format que SLOOP attend
@@ -152,7 +184,7 @@ function reply(d){
   if(d[4]===1){let v='';for(let i=5;i<d.length&&d[i]>=32&&d[i]<127;i++)v+=String.fromCharCode(d[i]);st.firmware=v;if(gotInfo)gotInfo();log('Firmware : '+v)}
   else if(d[4]===69)log(d[7]===0?'Son FM accepté par la piste '+(d[6]+1):'Son FM refusé, code '+d[7],d[7]!==0);
   else if(d[4]===8)log('Moteur '+d[5]+', preset '+d[6]);
-  else if(d[4]!==27)log('Réponse SLOOP : '+hexOf(d.slice(4,24)));
+  else if(![3,27,31].includes(d[4]))log('Réponse SLOOP : '+hexOf(d.slice(4,24)));
   return true;
 }
 // Demande la version sur chaque sortie et garde celle qui répond
@@ -205,11 +237,13 @@ if(!navigator.requestMIDIAccess){st.midi='API absente';show('sMidi','Indisponibl
 
 // Boîte aux lettres : command.json dans le dépôt GitHub. L'API anonyme permet 60 lectures par heure.
 const BOX='https://api.github.com/repos/starcrouz/Relais-fm1/contents/command.json?ref=main';
-let pending=null,checking=false,lastCheck=0;
+let offered=null,pending=null,checking=false,lastCheck=0;
 function flush(){
   if(!pending||paused||probing)return;
   if(!out){show('sLast','En attente du synthé : '+(pending.label||''),true);return}
-  const c=pending;pending=null;store.set('seen',String(c.id));run(c);
+  const c=pending;pending=null;
+  if(c.notes){offer(c);show('sLast','Prêt : '+c.label);return}
+  store.set('seen',String(c.id));run(c);
 }
 async function check(manual){
   if(checking||(!manual&&Date.now()-lastCheck<5000))return;checking=true;lastCheck=Date.now();
@@ -218,7 +252,7 @@ async function check(manual){
     if(a.status===403||a.status===429)throw Error('trop de vérifications, réessaie plus tard');
     if(!a.ok)throw Error('erreur '+a.status);
     const c=await a.json();show('sDb','Active');
-    if(String(c.id)!==store.get('seen')&&!(pending&&pending.id===c.id)){pending=c;log('Nouvel envoi : '+(c.label||c.id));flush()}
+    if(c.notes&&offered!==c.id||!c.notes&&String(c.id)!==store.get('seen')&&!(pending&&pending.id===c.id)){offered=c.id;pending=c;log('Nouvel envoi : '+(c.label||c.id));flush()}
     else if(manual&&!pending)log('Rien de nouveau');
   }catch(e){show('sDb','Erreur',true);log('Lecture des envois : '+e.message,true)}
   checking=false;
