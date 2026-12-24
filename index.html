@@ -1,0 +1,183 @@
+<!DOCTYPE html>
+<html lang="fr"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Relais FM-1</title>
+<meta name="claude:search" content="Relais MIDI pour le synthé FM-1, à ouvrir dans un navigateur compatible Web MIDI. La page reçoit des notes et des patches DX7 envoyés par Claude et les transmet au synthé en USB. On y choisit la sortie et le canal, on joue un petit clavier de test et on lit le journal. Aspect de synthé FM brun sombre et turquoise.">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#e9e2da,#1d1613);--panel:light-dark(#2b201b,#2b201b);--ink:light-dark(#241a15,#f3ebe3);--soft:light-dark(#5e4d43,#c0afa3);--teal:light-dark(#00695f,#4fd1c0);--line:light-dark(#b9aa9d,#574339);--warn:light-dark(#a3261a,#ff9584)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 Barlow,system-ui,sans-serif;overflow-x:clip}
+main{max-width:720px;margin:auto;padding:16px}
+h1{font-size:32px;line-height:1.05;margin:0 0 4px}h2{font-size:20px;margin:28px 0 8px}p{margin:0 0 12px}
+button,select,textarea{font:inherit;min-height:44px;border-radius:6px;border:1px solid var(--line);background:transparent;color:inherit;padding:8px 14px;touch-action:manipulation}
+select{width:100%}option{color:#241a15;background:#fff}
+button.go{background:#4fd1c0;color:#1d1613;border-color:#4fd1c0;font-weight:600}
+button:disabled{opacity:.45}:focus-visible{outline:3px solid var(--teal);outline-offset:2px}
+.row{display:flex;flex-wrap:wrap;gap:8px;margin:12px 0}
+@media (prefers-reduced-motion:reduce){*{transition:none!important}}
+</style></head><body><main>
+<h1>Relais FM-1</h1>
+<p>Connecte le synthé, puis reviens ici après chaque envoi de Claude : il part tout seul.</p>
+<style>
+.lcd{background:#2b201b;color:#f3ebe3;border-radius:10px;padding:16px}
+.lcd div{display:flex;justify-content:space-between;gap:12px;padding:8px 0;border-bottom:1px solid #574339}
+.lcd div:last-child{border:0}.lcd b{color:#4fd1c0;text-align:right;overflow-wrap:anywhere}.lcd b.bad{color:#ff9584}
+.two{display:grid;grid-template-columns:minmax(0,2fr) minmax(0,1fr);gap:8px}
+</style>
+<section class="lcd" aria-live="polite">
+<div><span>Accès MIDI</span><b id="sMidi">Pas encore demandé</b></div>
+<div><span>Synthé</span><b id="sOut">Non connecté</b></div>
+<div><span>Liaison Claude</span><b id="sDb">Connexion…</b></div>
+<div><span>Dernier envoi</span><b id="sLast">Aucun</b></div>
+</section>
+<div class="row"><button class="go" id="connect">Connecter le synthé</button><button id="check">Vérifier les envois</button><button id="panic">Couper le son</button><button id="pause" aria-pressed="false">Mettre en pause</button></div>
+<div class="two"><label>Sortie MIDI<select id="out"><option value="">Aucune</option></select></label><label>Canal<select id="ch"></select></label></div>
+
+<h2>Tester</h2>
+<style>
+.keys{display:grid;grid-template-columns:repeat(8,minmax(0,1fr));gap:4px}
+.keys button{height:92px;padding:0 0 8px;display:flex;align-items:flex-end;justify-content:center;background:#f3ebe3;color:#241a15;user-select:none;-webkit-user-select:none;touch-action:none}
+.keys button.on{background:#4fd1c0}
+</style>
+<div class="keys" id="keys"></div>
+<div class="row"><button id="bell">Envoyer le patch « cloche »</button><button id="ident">Interroger le synthé</button><button id="again" disabled>Rejouer le dernier envoi</button></div>
+<p id="tip">Le patch remplace le son en cours d'édition. Joue ensuite une touche pour l'écouter.</p>
+
+<details><summary>Envoi manuel, si la liaison Claude ne marche pas</summary>
+<p>Colle ici le message en hexadécimal donné par Claude.</p>
+<textarea id="hex" rows="4" style="width:100%" placeholder="F0 43 …" aria-label="Message hexadécimal"></textarea>
+<div class="row"><button id="sendhex">Envoyer</button></div></details>
+
+<h2>Journal</h2>
+<style>#log{list-style:none;margin:0;padding:0;font-size:14px;color:var(--soft)}#log li{padding:6px 0;border-bottom:1px solid var(--line);overflow-wrap:anywhere}#log .bad{color:var(--warn)}</style>
+<ul id="log"></ul>
+</main>
+<script>
+{
+const $=i=>document.getElementById(i);
+const store={get(k){try{return localStorage.getItem('fm1.'+k)}catch{return null}},set(k,v){try{localStorage.setItem('fm1.'+k,v)}catch{}}};
+let midi=null,out=null,db=null,paused=false,last=null,timers=[],busy=false,dirty=false;
+const lines=[],received=[],wired=new WeakSet();
+const st={midi:'non demandé',error:'',lastId:'',lastResult:''};
+const show=(id,t,bad)=>{$(id).textContent=t;$(id).className=bad?'bad':''};
+const hexOf=a=>Array.from(a,x=>x.toString(16).toUpperCase().padStart(2,'0')).join(' ');
+
+function log(t,bad){
+  const s=new Date().toLocaleTimeString('fr')+' · '+t;lines.unshift(s);lines.length=Math.min(lines.length,25);
+  const li=document.createElement('li');li.textContent=s;if(bad)li.className='bad';
+  $('log').prepend(li);while($('log').children.length>25)$('log').lastChild.remove();
+  report();
+}
+function report(){}
+
+function parse(h){
+  const t=String(h).trim().split(/[\s,]+/);
+  if(!t.every(x=>/^[0-9a-f]{1,2}$/i.test(x)))throw Error('Message hexadécimal invalide');
+  const b=t.map(x=>parseInt(x,16));
+  if(b[0]===0xF0){
+    if(b[b.length-1]!==0xF7||b.slice(1,-1).some(x=>x>127))throw Error('SysEx mal formé');
+    // Seulement les sons Yamaha/DX7 et l'identification : jamais de mise à jour du firmware
+    if(b[1]!==0x43&&!(b[1]===0x7E&&b[3]===6&&b[4]===1))throw Error('SysEx refusé : seuls les sons DX7 sont permis');
+  }else{
+    const n={8:3,9:3,10:3,11:3,12:2,13:2,14:3}[b[0]>>4];
+    if(b.length!==n||b.slice(1).some(x=>x>127))throw Error('Message MIDI invalide');
+  }
+  return b;
+}
+function onChannel(b){const c=+$('ch').value-1,r=b.slice();if(r[0]<0xF0)r[0]=r[0]&0xF0|c;else if(r[0]===0xF0&&r[1]===0x43)r[2]=r[2]&0xF0|c;return r}
+function send(b){if(!out)throw Error('Aucun synthé connecté');out.send(onChannel(b))}
+
+function stop(){timers.forEach(clearTimeout);timers=[];if(!out)return;
+  try{for(let n=0;n<128;n++)send([0x80,n,0]);send([0xB0,64,0]);send([0xB0,123,0])}catch(e){log(e.message,true)}}
+
+function play(cmd){
+  const ev=(cmd.events||[]).map(e=>({t:Math.max(0,+e.t||0),b:parse(e.b)}));
+  if(!ev.length)throw Error('Envoi vide');
+  if(!out)throw Error('Aucun synthé connecté');
+  if(timers.length)stop();
+  let bad=0;
+  timers=ev.map(e=>setTimeout(()=>{try{send(e.b)}catch(x){if(!bad++)log(x.message,true)}},e.t));
+  const end=Math.max(...ev.map(e=>e.t))+50;
+  timers.push(setTimeout(()=>{timers=[];st.lastResult=bad?bad+' erreurs':'envoyé';report()},end));
+  show('sLast',cmd.label||'Sans titre');log('Envoi : '+(cmd.label||'sans titre')+' ('+ev.length+' messages)');
+}
+function run(cmd){last=cmd;$('again').disabled=false;st.lastId=String(cmd.id||'');
+  try{play(cmd)}catch(e){st.lastResult=e.message;show('sLast',e.message,true);log(e.message,true)}}
+const act=f=>()=>{try{f()}catch(e){log(e.message,true)}};
+
+function refresh(){
+  const outs=[...midi.outputs.values()],want=store.get('out');
+  const old=out;out=outs.find(o=>out&&o.id===out.id)||outs.find(o=>o.name===want)||outs.find(o=>/fm.?1|vave/i.test(o.name||''))||(outs.length===1?outs[0]:null);
+  $('out').replaceChildren(new Option(outs.length?'Choisir…':'Aucune',''),...outs.map(o=>new Option(o.name||'Sans nom',o.id)));
+  $('out').value=out?out.id:'';
+  show('sOut',out?out.name||'Connecté':outs.length?'Choisis une sortie':'Aucun appareil détecté',!out);
+  for(const i of midi.inputs.values())if(!wired.has(i)){wired.add(i);i.onmidimessage=e=>{
+    if(!e.data||e.data[0]>=0xF8)return;received.unshift(hexOf(e.data.slice(0,200))+(e.data.length>200?' …':''));received.length=Math.min(received.length,10);
+    if(e.data[0]===0xF0)log('Reçu du synthé : '+hexOf(e.data.slice(0,24)));else report()}}
+  if((old&&old.id)!==(out&&out.id))log(out?'Synthé connecté : '+out.name:'Synthé débranché',!out);
+  flush();
+}
+async function connect(){
+  if(!navigator.requestMIDIAccess){st.midi='API absente';show('sMidi','Indisponible ici',true);log('Ce navigateur ne donne pas accès au MIDI. Ouvre la page dans MIDIWeb Browser.',true);return}
+  $('connect').disabled=true;show('sMidi','Demande en cours…');
+  try{midi=await navigator.requestMIDIAccess({sysex:true});st.midi='accordé, sysex='+midi.sysexEnabled;show('sMidi','Accordé');midi.onstatechange=refresh;refresh();log('Accès MIDI accordé')}
+  catch(e){st.midi='refusé';st.error=(e&&e.name||'')+' '+(e&&e.message||e);show('sMidi','Refusé',true);log('Accès MIDI refusé : '+st.error,true)}
+  $('connect').disabled=false;
+}
+
+// Patch DX7 d'une voix (155 octets) : algorithme 5, trois paires porteuse/modulateur
+function bell(){
+  const op=(r,l,vel,level,coarse,fine,det)=>[...r,...l,39,0,0,0,0,2,0,vel,level,0,coarse,fine,det];
+  const m=[95,45,30,35],c=[96,32,24,34],L=[99,70,0,0];
+  const v=[...op(m,L,3,72,7,0,7),...op(c,L,2,82,2,0,9),...op(m,L,3,74,3,50,7),...op(c,L,2,90,1,0,5),...op(m,L,3,76,3,50,8),...op(c,L,2,96,1,0,7),
+    99,99,99,99,50,50,50,50,4,3,1,30,0,0,0,0,0,3,24,...Array.from('CLOCHE    ',x=>x.charCodeAt(0))];
+  const sum=v.reduce((a,b)=>a+b,0);
+  return [0xF0,0x43,0,0,1,0x1B,...v,(128-sum%128)%128,0xF7];
+}
+
+$('ch').append(...Array.from({length:16},(_,i)=>new Option(i+1,i+1)));$('ch').value=store.get('ch')||'1';
+$('hex').value=store.get('hex')||'';$('hex').oninput=()=>store.set('hex',$('hex').value);
+$('ch').onchange=()=>{const n=$('ch').value;store.set('ch',n);log('Canal '+n)};
+$('out').onchange=()=>{out=midi&&[...midi.outputs.values()].find(o=>o.id===$('out').value)||null;if(out)store.set('out',out.name);show('sOut',out?out.name:'Choisis une sortie',!out);flush()};
+$('connect').onclick=connect;$('panic').onclick=()=>{stop();log('Son coupé')};
+$('pause').onclick=()=>{paused=!paused;$('pause').setAttribute('aria-pressed',paused);$('pause').textContent=paused?'Reprendre':'Mettre en pause';if(paused)stop();log(paused?'En pause : les envois de Claude attendent':'Relais actif');flush()};
+$('bell').onclick=act(()=>play({label:'Patch cloche',events:[{b:hexOf(bell())}]}));
+$('ident').onclick=act(()=>play({label:'Identification',events:[{b:'F0 7E 7F 06 01 F7'}]}));
+$('again').onclick=act(()=>last&&play(last));
+$('sendhex').onclick=act(()=>play({label:'Envoi manuel',events:$('hex').value.trim().split('\n').filter(x=>x.trim()).map((b,i)=>({t:i*60,b}))}));
+[['Do',60],['Ré',62],['Mi',64],['Fa',65],['Sol',67],['La',69],['Si',71],['Do',72]].forEach(([n,k])=>{
+  const b=document.createElement('button');b.textContent=n;let on=false;
+  const up=()=>{if(!on)return;on=false;b.className='';try{send([0x80,k,0])}catch{}};
+  const down=()=>{if(on)return;try{send([0x90,k,100]);on=true;b.className='on'}catch(e){log(e.message,true)}};
+  b.onpointerdown=e=>{e.preventDefault();try{b.setPointerCapture(e.pointerId)}catch{}down()};b.onpointerup=b.onpointercancel=b.onlostpointercapture=up;
+  b.onkeydown=e=>{if((e.key===' '||e.key==='Enter')&&!e.repeat){e.preventDefault();down()}};b.onkeyup=b.onblur=up;$('keys').append(b)});
+addEventListener('pagehide',stop);
+if(!navigator.requestMIDIAccess){st.midi='API absente';show('sMidi','Indisponible ici',true)}
+
+// Boîte aux lettres : command.json dans le dépôt GitHub. L'API anonyme permet 60 lectures par heure.
+const BOX='https://api.github.com/repos/starcrouz/relais-fm1/contents/command.json?ref=main';
+let pending=null,checking=false,lastCheck=0;
+function flush(){
+  if(!pending||paused)return;
+  if(!out){show('sLast','En attente du synthé : '+(pending.label||''),true);return}
+  const c=pending;pending=null;store.set('seen',String(c.id));run(c);
+}
+async function check(manual){
+  if(checking||(!manual&&Date.now()-lastCheck<5000))return;checking=true;lastCheck=Date.now();
+  try{
+    const a=await fetch(BOX,{cache:'no-store',headers:{Accept:'application/vnd.github.raw+json'}});
+    if(a.status===403||a.status===429)throw Error('trop de vérifications, réessaie plus tard');
+    if(!a.ok)throw Error('erreur '+a.status);
+    const c=await a.json();show('sDb','Active');
+    if(String(c.id)!==store.get('seen')&&!(pending&&pending.id===c.id)){pending=c;log('Nouvel envoi : '+(c.label||c.id));flush()}
+    else if(manual&&!pending)log('Rien de nouveau');
+  }catch(e){show('sDb','Erreur',true);log('Lecture des envois : '+e.message,true)}
+  checking=false;
+}
+$('check').onclick=()=>check(true);
+addEventListener('visibilitychange',()=>{if(!document.hidden)check()});
+setInterval(()=>{if(!document.hidden)check()},90000);
+check();
+}
+</script></body></html>
